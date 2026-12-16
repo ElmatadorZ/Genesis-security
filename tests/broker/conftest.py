@@ -30,14 +30,25 @@ HOSTS = ["app.example.com", "api.example.com"]
 
 
 class FakeClock:
+    """Wall clock (`t`, callable) and monotonic clock (`m`, via .mono) for tests.
+    advance() moves both, like real time; set_wall() moves only the wall clock,
+    like an attacker or a bad NTP step (F4)."""
     def __init__(self, t: float = T0):
         self.t = t
+        self.m = 1000.0
 
     def __call__(self) -> float:
         return self.t
 
+    def mono(self) -> float:
+        return self.m
+
     def advance(self, s: float) -> None:
         self.t += s
+        self.m += s
+
+    def set_wall(self, t: float) -> None:
+        self.t = t
 
 
 @dataclass
@@ -88,7 +99,7 @@ class Env:
     def config(self, **over) -> BrokerConfig:
         kw = dict(state_dir=self.state, trusted_keys_path=self.trusted, policy_path=self.policy_path,
                   audit_path=self.audit, gate_key_path=self.gate_key, research_uid=RESEARCH_UID,
-                  owner_uid=OWNER_UID, clock=self.clock)
+                  owner_uid=OWNER_UID, clock=self.clock, monotonic=self.clock.mono)
         kw.update(over)
         return BrokerConfig(**kw)
 

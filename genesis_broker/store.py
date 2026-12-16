@@ -44,6 +44,10 @@ class StateDir:
         return self.path / "policy_hwm.json"
 
     @property
+    def clock_hwm_file(self) -> Path:
+        return self.path / "clock_hwm.json"
+
+    @property
     def grants_ledger(self) -> Path:
         return self.path / "consumed_grants.jsonl"
 
@@ -94,6 +98,17 @@ class StateDir:
                 raise Deny("policy_equivocation", f"version {version} re-signed with different content")
         hwm[policy_id] = {"version": version, "digest": digest}
         _atomic_write(self.hwm_file, json.dumps(hwm, sort_keys=True))
+
+    # ── wall-clock high-water mark (F4) ──
+    def read_clock_hwm(self) -> float:
+        d = _read_json(self.clock_hwm_file, {"wall": 0.0})
+        w = d.get("wall") if isinstance(d, dict) else None
+        if not isinstance(w, (int, float)) or isinstance(w, bool):
+            raise StartupRefused("clock_hwm.json is corrupt")
+        return float(w)
+
+    def write_clock_hwm(self, wall: float) -> None:
+        _atomic_write(self.clock_hwm_file, json.dumps({"wall": wall}))
 
     # ── append-only ledgers ──
     def append(self, ledger: Path, record: dict) -> None:

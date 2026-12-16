@@ -73,7 +73,9 @@ class BrokerConfig:
     max_age_s: float = 300.0
     max_nonces_per_session: int = 20_000
     max_response_bytes: int = 1 << 20
-    clock: Callable[[], float] = field(default=time.time)
+    clock: Callable[[], float] = field(default=time.time)          # wall clock (expiry, ts)
+    monotonic: Callable[[], float] = field(default=time.monotonic)  # in-epoch durations (F4)
+    clock_tolerance_s: float = 2.0      # wall-clock step-back tolerated before halting (F4)
 
 
 class Broker:
@@ -88,6 +90,10 @@ class Broker:
         self.audit_factory = audit_factory
         self.state = StateDir(config.state_dir)
         self.clock = config.clock
+        self.mono = config.monotonic
+        self._wall_hwm = 0.0
+        self._hwm_saved_at = 0.0
+        self._max_offset = float("-inf")
         self.auth_lock = threading.Lock()          # the single linearization lock
         self._nonce_lock = threading.Lock()
         self.sessions: dict[str, Session] = {}
@@ -148,6 +154,14 @@ class Broker:
                 raise StartupRefused(f"revocation ledger entry does not verify: {e}") from None
         self.consumed_grants = {str(r.get("grant_id")) for r in st.read(st.grants_ledger)}
         self.policy, self.gate = policy, gate
+        hwm, now = st.read_clock_hwm(), self.clock()
+        if now + cfg.clock_tolerance_s < hwm:
+            raise StartupRefused(f"wall clock {now:.0f} is {hwm - now:.0f}s behind the persisted high-water "
+                                 f"mark {hwm:.0f} — clock rollback; owner must investigate")
+        self._wall_hwm = max(hwm, now)
+        self._max_offset = now - self.mono()
+        st.write_clock_hwm(self._wall_hwm)
+        self._hwm_saved_at = self._wall_hwm
         for v in PROXY_ENV:
             os.environ.pop(v, None)
         self.epoch = secrets.token_hex(8)
@@ -197,6 +211,7 @@ class Broker:
             g = self.keys.verify(envelope, "session_grant")
             with self.auth_lock:
                 now = self.clock()
+                self._check_clock_locked(now)
                 s = Session.from_grant(g, self.policy, now)
                 if s.peer_uid != self.cfg.research_uid:
                     raise Deny("grant", "grant peer_uid is not the configured research uid")
@@ -210,12 +225,13 @@ class Broker:
                                   {"grant_id": s.grant_id, "session_id": s.session_id, "ts": now})
                 self.consumed_grants.add(s.grant_id)
                 s.epoch = self.epoch
+                s.mono_deadline = self.mono() + (s.expires_at - now)
                 self.audit.record("broker.session_activated",
                                   {"grant_id": s.grant_id, "session_id": s.session_id, "epoch": self.epoch,
                                    "hosts": sorted(s.hosts), "expires_at": s.expires_at})
                 self.sessions[s.session_id] = s
                 self.session_buckets[s.session_id] = TokenBucket(
-                    self.policy.session_rate.capacity, self.policy.session_rate.per_s, self.clock)
+                    self.policy.session_rate.capacity, self.policy.session_rate.per_s, self.mono)
             return {"ok": True, "session_id": s.session_id, "epoch": self.epoch}
         except Deny as d:
             return self._deny(d, None, None)
@@ -288,15 +304,19 @@ class Broker:
         now = self.clock()
         if abs(now - p.ts) > self.cfg.max_age_s:
             raise Deny("stale", f"proposal ts is {now - p.ts:.0f}s from broker clock")
+        mono = self.mono()
         with self._nonce_lock:
+            # Nonces are remembered for max_age_s of MONOTONIC time plus the clock
+            # tolerance, so a wall-clock step back cannot shorten the replay window (F4).
+            # A nonce only leaves the set once its ts could no longer pass the check above.
             for n, t in list(s.nonces.items()):
-                if now - t > self.cfg.max_age_s:
+                if mono - t > 2 * self.cfg.max_age_s + self.cfg.clock_tolerance_s:
                     del s.nonces[n]
             if p.nonce in s.nonces:
                 raise Deny("replay", "nonce already used in this session")
             if len(s.nonces) >= self.cfg.max_nonces_per_session:
                 raise Deny("rate", "too many proposals in the replay window")
-            s.nonces[p.nonce] = now
+            s.nonces[p.nonce] = mono
 
     @staticmethod
     def _check_scope(s: Session, p: Proposal, policy: BrokerPolicy) -> None:
@@ -312,8 +332,15 @@ class Broker:
             now = self.clock()
             if self.halted:
                 raise Deny("halted", "broker halted")
-            if not s.live(now) or any(r.covers(s) for r in self.revocations):
-                raise Deny("revoked" if s.state == "revoked" else "expired", "session not live")
+            self._check_clock_locked(now)
+            if s.latch_expiry(now, self.mono()):
+                self._audit_or_halt("broker.session_expired", {"session_id": s.session_id})
+            if s.state == "active" and any(r.covers(s) for r in self.revocations):
+                s.state = "revoked"
+            if s.state != "active":
+                raise Deny(s.state, "session not live")
+            if now < s.not_before:
+                raise Deny("not_yet_valid", "session not_before is in the future")
             if s.policy_version != self.policy.version or s.policy_id != self.policy.policy_id:
                 raise Deny("policy_changed", "session was granted under a different policy version")
             self._check_scope(s, p, self.policy)               # R-5: against the policy in force
@@ -321,7 +348,7 @@ class Broker:
                 raise Deny("budget", "session request budget exhausted")
             sb = self.session_buckets[s.session_id]
             hb = self.host_buckets.setdefault(
-                p.host, TokenBucket(self.policy.host_rate.capacity, self.policy.host_rate.per_s, self.clock))
+                p.host, TokenBucket(self.policy.host_rate.capacity, self.policy.host_rate.per_s, self.mono))
             if not sb.take():
                 raise Deny("rate", "session rate limit")
             if not hb.take():
@@ -401,6 +428,27 @@ class Broker:
     def _redact_headers(h: dict[str, str]) -> dict[str, str]:
         return {k: ("[REDACTED]" if any(w in k.lower() for w in SENSITIVE_HEADER_WORDS) else str(v)[:512])
                 for k, v in list(h.items())[:50]}
+
+    def _check_clock_locked(self, now: float) -> None:
+        """F4 rollback detection.
+
+        In-process: (wall - monotonic) only grows (forward NTP steps raise it; time
+        passing leaves it unchanged), so a drop of more than clock_tolerance_s means the
+        wall clock was stepped back — even if it happened while the Broker was idle.
+        Across restarts/reboots (monotonic restarts): the persisted wall high-water mark.
+        """
+        offset = now - self.mono()
+        floor = max(self._max_offset, self._wall_hwm - now + offset)
+        if offset + self.cfg.clock_tolerance_s < floor:
+            self._halt(f"wall clock stepped back {floor - offset:.1f}s (tolerance {self.cfg.clock_tolerance_s}s)")
+            self._audit_or_halt("broker.clock_rollback", {"wall": now, "step_back_s": round(floor - offset, 3)})
+            raise Deny("halted", "clock rollback detected")
+        self._max_offset = max(self._max_offset, offset)
+        if now > self._wall_hwm:
+            self._wall_hwm = now
+            if now - self._hwm_saved_at >= 1.0:
+                self.state.write_clock_hwm(now)
+                self._hwm_saved_at = now
 
     def _require_running(self, allow_halted: bool = False) -> None:
         if not self.started:

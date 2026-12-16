@@ -40,7 +40,8 @@ class Session:
     expires_at: float
     max_requests: int
     epoch: str = ""
-    state: str = "active"              # active | revoked
+    state: str = "active"              # active | revoked | expired   (revoked/expired are terminal)
+    mono_deadline: float = float("-inf")   # set at activation from the monotonic clock (F4)
     requests_used: int = 0
     nonces: dict[str, float] = field(default_factory=dict)
 
@@ -78,8 +79,17 @@ class Session:
             raise Deny("grant", "grant already expired")
         return s
 
-    def live(self, now: float) -> bool:
-        return self.state == "active" and self.not_before <= now < self.expires_at
+    def time_expired(self, now_wall: float, now_mono: float) -> bool:
+        """Expired by EITHER clock. Rolling the wall clock back cannot extend a session,
+        because the monotonic deadline still runs out (F4)."""
+        return now_wall >= self.expires_at or now_mono >= self.mono_deadline
+
+    def latch_expiry(self, now_wall: float, now_mono: float) -> bool:
+        """Expiry is terminal: once observed, the session never becomes active again."""
+        if self.state == "active" and self.time_expired(now_wall, now_mono):
+            self.state = "expired"
+            return True
+        return False
 
 
 @dataclass(frozen=True)
