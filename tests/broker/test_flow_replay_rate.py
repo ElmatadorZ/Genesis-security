@@ -88,27 +88,51 @@ def test_host_must_be_in_grant_subset(env):
 
 
 def test_request_budget(env):
+    """Restructured for F6: a session can no longer make a second ALLOWED request
+    (T3 taint + touches_private ⇒ gate HOLD), so the budget is shown with max_requests=1.
+    The budget is checked before the gate, so the code proves the budget fired."""
     t = FakeTransport()
     b = env.broker(t)
-    g = env.grant(max_requests=3)
+    g = env.grant(max_requests=1)
     b.activate_session(g)
     sid = g["payload"]["session_id"]
-    codes = [b.handle(proposal(sid), RESEARCH).get("code") for _ in range(5)]
-    assert codes == [None, None, None, "budget", "budget"] and len(t.calls) == 3
+    codes = [b.handle(proposal(sid), RESEARCH).get("code") for _ in range(3)]
+    assert codes == [None, "budget", "budget"] and len(t.calls) == 1
     b.stop()
 
 
-def test_rate_limit_and_refill(env):
-    env.write_policy(session_cap=2)
+def test_rate_limit_and_refill_session_bucket(env):
+    """Restructured for F6: after refill the session's next proposal passes the rate
+    check and is stopped by the gate's L3 rule (gate_hold), not by the rate limit."""
+    env.write_policy(session_cap=1)
     t = FakeTransport()
     b = env.broker(t)
     g = env.grant()
     b.activate_session(g)
     sid = g["payload"]["session_id"]
-    assert [b.handle(proposal(sid), RESEARCH).get("code") for _ in range(3)] == [None, None, "rate"]
+    assert [b.handle(proposal(sid), RESEARCH).get("code") for _ in range(2)] == [None, "rate"]
     env.clock.advance(1.0)                              # 1 token/s
-    assert b.handle(proposal(sid, ts=env.clock.t), RESEARCH)["ok"]
-    assert len(t.calls) == 3
+    assert b.handle(proposal(sid, ts=env.clock.t), RESEARCH)["code"] == "gate_hold"
+    assert len(t.calls) == 1
+    b.stop()
+
+
+def test_rate_limit_and_refill_host_bucket(env):
+    """The same refill, shown end-to-end to an ALLOWED request, across sessions."""
+    env.write_policy(host_cap=1)
+    t = FakeTransport()
+    b = env.broker(t)
+    sids = []
+    for _ in range(3):
+        g = env.grant()
+        b.activate_session(g)
+        sids.append(g["payload"]["session_id"])
+    assert b.handle(proposal(sids[0]), RESEARCH)["ok"]
+    assert b.handle(proposal(sids[1]), RESEARCH)["code"] == "rate"
+    env.clock.advance(1.0)
+    assert b.handle(proposal(sids[1], ts=env.clock.t), RESEARCH)["ok"]
+    assert b.handle(proposal(sids[2], ts=env.clock.t), RESEARCH)["code"] == "rate"
+    assert len(t.calls) == 2
     b.stop()
 
 

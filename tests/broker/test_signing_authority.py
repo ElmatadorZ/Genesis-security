@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from genesis_broker.errors import StartupRefused
+from genesis_security.tiers import Tier
 from genesis_owner import OwnerSigner, generate_keypair
 
 from .conftest import OWNER_UID, RESEARCH, RESEARCH_UID, T0, proposal
@@ -130,7 +131,8 @@ def test_gate_context_comes_from_broker_not_proposal(running):
     assert b.handle(proposal(sid), RESEARCH)["ok"]
     tool, args, ctx = seen[0]
     assert set(args) == {"url", "headers"}
-    assert ctx["agent"] == f"research:{sid}" and int(ctx["origin_tier"]) == 1
+    assert ctx["agent"] == f"research:{sid}" and ctx["origin_tier"] == Tier.T2      # F1
+    assert ctx["touches_private"] is True                                          # F6
     assert b.handle(proposal(sid, origin_tier=0), RESEARCH)["code"] == "schema"
     assert len(seen) == 1
 

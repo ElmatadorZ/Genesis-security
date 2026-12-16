@@ -56,6 +56,8 @@ from .transport import OutboundRequest, Transport, TransportResult
 
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
              "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+RESEARCH_TIER = Tier.T2            # F1 — never T0/T1
+TOUCHES_PRIVATE_V1 = True          # F6 — conservative default, no downgrade path in v1
 SENSITIVE_HEADER_WORDS = ("cookie", "authorization", "token", "key", "secret", "session")
 
 
@@ -327,9 +329,7 @@ class Broker:
                 raise Deny("rate", "host rate limit")
             try:
                 v = self.gate.pre_tool_call(p.intent, {"url": p.url, "headers": p.headers},
-                                            {"origin_tier": Tier.T1,          # from the signed grant,
-                                             "agent": f"research:{s.session_id}",  # never from the proposal
-                                             "task_id": s.session_id})
+                                            self._gate_ctx(s))
             except Exception as e:  # noqa: BLE001 — gate failure (e.g. its audit write) fails closed
                 sb.refund(); hb.refund()
                 self._halt_locked(f"gate raised: {type(e).__name__}: {e}")
@@ -385,6 +385,18 @@ class Broker:
                 "content": tainted.value, "tier": int(tainted.tier)}
 
     # ═════════════════════════ helpers ═════════════════════════
+    @staticmethod
+    def _gate_ctx(s: Session) -> dict:
+        """Gate context for a research action — built ONLY here, never from a Proposal.
+
+        F1: a research agent is at most T2 ("verified internal agent"). An owner-signed
+        grant authorises the session; it does not turn the agent into an owner
+        message (T1). F6: touches_private=True is the v1 conservative default, so the
+        core's L3 lethal-trifecta rule applies once the session has seen T3 content.
+        """
+        return {"origin_tier": RESEARCH_TIER, "touches_private": TOUCHES_PRIVATE_V1,
+                "agent": f"research:{s.session_id}", "task_id": s.session_id}
+
     @staticmethod
     def _redact_headers(h: dict[str, str]) -> dict[str, str]:
         return {k: ("[REDACTED]" if any(w in k.lower() for w in SENSITIVE_HEADER_WORDS) else str(v)[:512])

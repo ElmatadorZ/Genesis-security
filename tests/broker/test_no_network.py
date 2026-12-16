@@ -83,11 +83,16 @@ sys.addaudithook(_hook)
 
 def test_full_flow_opens_no_inet_socket(running):
     env, b, t, sid = running
+    sids = [sid]                                     # F6: one allowed request per session
+    for _ in range(4):
+        g = env.grant()
+        assert b.activate_session(g)["ok"]
+        sids.append(g["payload"]["session_id"])
     _EVENTS.clear()
     _ON.set()
     try:
-        for _ in range(5):
-            assert b.handle(proposal(sid), RESEARCH)["ok"]
+        for s in sids:
+            assert b.handle(proposal(s), RESEARCH)["ok"]
         b.handle(proposal(sid, url="https://unlisted.example.org/"), RESEARCH)
         b.revoke(env.revocation("session", sid))
     finally:

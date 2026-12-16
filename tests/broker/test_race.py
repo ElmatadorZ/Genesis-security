@@ -70,7 +70,36 @@ def test_R2_revoke_after_commit_does_not_recall(running):
 
 
 def test_R3_concurrent_proposals_never_exceed_tokens(env):
-    env.write_policy(session_cap=2, host_cap=100)             # "max_rps = 2" with a frozen clock
+    """50 sessions, one proposal each, released together; host bucket = 2 → exactly 2
+    commits. (Restructured for F6: within one session only the first request can be
+    allowed, so concurrency against the token count is shown across sessions.)"""
+    env.write_policy(session_cap=50, host_cap=2)
+    t = FakeTransport()
+    b = env.broker(t)
+    sids = []
+    for _ in range(50):
+        g = env.grant()
+        b.activate_session(g)
+        sids.append(g["payload"]["session_id"])
+    start = threading.Barrier(50)
+    results = []
+
+    def worker(sid):
+        start.wait()
+        results.append(b.handle(proposal(sid), RESEARCH))
+
+    ths = [threading.Thread(target=worker, args=(s,)) for s in sids]
+    [x.start() for x in ths]
+    [x.join(10) for x in ths]
+    assert sum(r["ok"] for r in results) == 2 and len(t.calls) == 2
+    assert len(_events(env, "broker.authorization_committed")) == 2
+    b.stop()
+
+
+def test_R3_single_session_concurrency_never_exceeds_tokens(env):
+    """50 concurrent proposals in ONE session, session bucket = 2: commits ≤ 2
+    (it may be 1, because the first response taints the task and the gate HOLDs)."""
+    env.write_policy(session_cap=2, host_cap=100)
     t = FakeTransport()
     b = env.broker(t)
     g = env.grant()
@@ -86,8 +115,9 @@ def test_R3_concurrent_proposals_never_exceed_tokens(env):
     ths = [threading.Thread(target=worker) for _ in range(50)]
     [x.start() for x in ths]
     [x.join(10) for x in ths]
-    assert sum(r["ok"] for r in results) == 2 and len(t.calls) == 2
-    assert len(_events(env, "broker.authorization_committed")) == 2
+    n = sum(r["ok"] for r in results)
+    assert 1 <= n <= 2 and len(t.calls) == n
+    assert len(_events(env, "broker.authorization_committed")) == n
     b.stop()
 
 
