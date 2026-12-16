@@ -21,13 +21,18 @@ classifiers = [
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
 ]
-dependencies = []   # stdlib only, by design
+dependencies = []   # stdlib only, by design (the core never needs more)
+
+[project.optional-dependencies]
+# Research Broker + owner signing CLI only. The core stays stdlib-only.
+broker = ["cryptography>=42"]
 
 [project.scripts]
 genesis-security = "genesis_security.cli:main"
+genesis-owner = "genesis_owner.cli:main"
 
 [tool.setuptools]
-packages = ["genesis_security"]
+packages = ["genesis_security", "genesis_broker", "genesis_owner"]
 
 [tool.setuptools.package-data]
 genesis_security = ["default_policy.toml"]

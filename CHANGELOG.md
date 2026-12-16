@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Phase 1 prototype (branch `phase1/no-network-broker`, not merged)
+
+- New `genesis_broker` package: Research Broker with **no network transport** (strict IPC schema,
+  Ed25519 verify-only authority, session grants, revocation, single auth lock, rate limits,
+  gate-configuration checks G1–G5, audit-failure halting, restart recovery, SO_PEERCRED identity)
+- New `genesis_owner` package + `genesis-owner` CLI for owner-side signing (private key never on the Broker)
+- Optional extra `broker = ["cryptography>=42"]`; the core `genesis_security` is unchanged and stays stdlib-only
+- Docs: `docs/broker/architecture.md`, `docs/broker/phase1-test-report.md`
+
 ## 1.0.0 — 2026-11-20
 
 First public release.

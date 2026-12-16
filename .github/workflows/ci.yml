@@ -28,3 +28,23 @@ jobs:
         run: genesis-security demo
       - name: Red team (0 failures required)
         run: genesis-security redteam
+
+  broker:
+    # Phase 1 Research Broker (Linux, Python >= 3.12: the sandbox needs os.unshare). Runs as root via sudo so the
+    # real-uid / network-namespace isolation tests execute instead of skipping.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install with broker extra
+        run: python -m pip install ".[broker]" pytest
+      - name: Broker tests (as root, no skips allowed)
+        run: sudo "$(which python)" -m pytest tests/broker -v -rxXs -p no:cacheprovider
+      - name: Isolation tests actually ran
+        run: sudo "$(which python)" -m pytest tests/broker/test_isolation_ipc.py -v -p no:cacheprovider | tee iso.txt && ! grep -q SKIPPED iso.txt
