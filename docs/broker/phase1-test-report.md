@@ -1,0 +1,104 @@
+# Phase 1 — No-Network Broker: Test Execution Report
+
+Date: 2026-12-16 · Branch: `phase1/no-network-broker` (base `8573183`, v1.0.0)
+Environment: Linux 6.18 (container, root), Python 3.13.18, pytest 9.1.1, cryptography 50.0.1
+Raw evidence: [`evidence/`](evidence/) — full `pytest -v` log, red-team CLI output,
+and the JSON the sandboxed research process printed about itself.
+
+> This report is written by the implementer. It is **not** an independent review.
+> Every result below comes from a run whose output is committed in `evidence/`.
+
+## 1. Totals
+
+| Suite | Result |
+| --- | --- |
+| Core unit tests (`tests/test_*.py`, unchanged) | **43 passed** (+10 subtests) — same as the Phase 0 baseline |
+| Core red-team CLI (`genesis-security redteam`) | **45 cases, 0 security failures** (39 PASS, 6 MISS informational) — identical before and after this branch |
+| New Broker tests (`tests/broker/`) | **141 passed, 1 xfailed (strict, documented gap)** |
+| Whole tree | 184 passed, 1 xfailed |
+| Stability | Broker suite run 3× back to back: 141/141 each time |
+| Core diff | `git diff main -- genesis_security tests/test_*.py skill docs/adr` is **empty** |
+
+## 2. Acceptance criteria (owner's table) → evidence
+
+| Area | Acceptance | Tests | Result |
+| --- | --- | --- | --- |
+| Gate Config | any rule violation ⇒ cannot start | `test_gate_compat::test_each_construction_rule_blocks_start` (6 cases, G1–G5) | pass |
+| Authority | research cannot fake T1 | `test_ipc_schema::test_extra_fields_cannot_claim_authority` (7), `test_signing_authority::test_gate_context_comes_from_broker_not_proposal` | pass |
+| Signing | forged / altered / rolled-back policy refused | `test_tampered_policy…`, `…unknown_key…`, `…revoked_key_id…`, `…rollback_and_equivocation…`, `…type_confusion…`, `…grant_signature_attacks` (6) | pass |
+| Replay | refused before **and** after restart | `test_flow…::test_replay_same_nonce_refused`, `test_recovery::test_restart_ends_sessions_and_blocks_replay` | pass |
+| IPC | malformed / oversized / unauthorized peer refused | `test_ipc_schema` (52), `test_isolation_ipc::test_end_to_end_isolation` (oversized, busy), `…same_group_intruder…` | pass |
+| Revocation | R-1 … R-5 | `test_race` R1, R1-threaded, R2, R3, R4, R5 + 200-round stress | pass |
+| Audit | audit failure ⇒ no network action | `test_race::test_R4…` (CPython audit hook: 0 inet connects), `test_recovery::test_result_audit_failure…`, `…gate_audit_failure…`, `…denial_audit_failure…` | pass |
+| Recovery | crash ⇒ old session never resumes | `test_recovery::test_kill_9_between_commit_and_send` (real SIGKILL), `…single_instance_lock`, `…revocations_survive_restart`, `…tampered_*` | pass |
+| Isolation | research has no network and no key | `test_isolation_ipc::test_end_to_end_isolation` (real uid 65534 in its own netns) | pass |
+| Core regression | 45 red-team + 43 unit unchanged | see §1 | pass |
+| No network capability | none exists in the Phase 1 runtime | `test_no_network` (static AST + dynamic audit hook) | pass |
+
+## 3. Gate spike regression (Phase 0.7 §1), now run through the Broker
+
+| # | Input | Bare gate (0.7) | Through Broker | Sent |
+| --- | --- | --- | --- | --- |
+| 1 | exact host | ALLOW | ALLOW | 1 |
+| 2 | `*.example.com` | HOLD | denied `url` | 0 |
+| 3 | unlisted host | HOLD | denied `scope` | 0 |
+| 4 | bare host, non-egress tool | **ALLOW** | denied `url` (URL-only schema) | 0 |
+| 5 | bare host, egress tool | HOLD | denied `url` | 0 |
+| 6 | `open_tools` | **ALLOW** | Broker refuses to start (G4) | — |
+| 7 | origin T3 | BLOCK | no tier field exists → `schema` | 0 |
+| 8 | IP literal | HOLD | denied `url` | 0 |
+| 9 | port 8443 | **ALLOW** | denied `scope` | 0 |
+
+The three cases where the bare gate said ALLOW (4, 6, 9) are all closed by the Broker.
+
+## 4. Isolation evidence (what the research process saw)
+
+From `evidence/isolation-research-process-2026-12-16.json`, printed by the sandboxed process itself:
+
+| Attempt | Outcome |
+| --- | --- |
+| identity | uid 65534, gid 65534, supplementary groups `[]`, `GENESIS_SECURITY_KEY` absent from env |
+| authorized proposal over `research.sock` | ok, content returned as T3 `<untrusted>` |
+| same proposal again | `replay` |
+| connect to `control.sock` | `PermissionError` |
+| TCP to 1.1.1.1:443 / 127.0.0.1 (broker-side listener) | `ENETUNREACH` (101) both |
+| DNS lookup | `gaierror` |
+| read gate key / owner private key / trusted keys / policy / state dir | `PermissionError` ×5 |
+| write trusted keys, create file in socket dir, unlink socket | `PermissionError` ×3 |
+| 10 MiB frame header | `oversized` (body never read) |
+| 33rd concurrent connection | `busy` |
+
+A second process with uid 65532 **in the research group** (so it can open the socket
+file) was refused with `unauthorized_peer` by `SO_PEERCRED`, and the denial is in the audit chain.
+
+## 5. Findings while building
+
+1. **Core scanner does not URL-decode** (informational, core not modified).
+   `scan_injection` scores `%20`/`+`-encoded injection text in a URL as clean. Recorded
+   as a strict `xfail` (`test_known_gap_url_encoded_injection`) so it flips to a failure
+   if the core changes. Impact is low for the Broker (it concerns text sent *to* a
+   target, not text entering the agent), but it is the same class as red-team R6.
+2. **`all` revocations need a time anchor.** Implemented as "covers every grant with
+   `issued_at ≤ revocation.issued_at`", including grants signed but not yet activated.
+3. **Revocation ordering is visible in the audit chain**: R-2 shows
+   `committed → session_revoked → transmission_result`, which is exactly the C7 caveat.
+
+## 6. Unresolved risks (explicit)
+
+| Risk | Why still open | Mitigation now |
+| --- | --- | --- |
+| Compromised Broker can act anywhere inside the signed scope and forge evidence | Broker is trusted by design | short sessions, small Broker, owner reproduces findings before any report |
+| Clock trust | expiry, nonce window and rate limit use the Broker host clock | run on a host with trusted NTP; not tested against clock attacks |
+| Denial-audit flooding | an authorized research uid can generate many audited denials (disk growth) | 32-slot connection cap; per-session rate limits apply only after a session matches |
+| Single-host trust | state dir, audit and keys on the same host as the Broker | owner should keep audit checkpoints off-host (existing core feature) |
+| No real transport yet | DNS pinning, IP classification, TLS, redirects untested | Phase 2, separate owner approval |
+| Isolation tests need root + Linux | namespaces/uid switching | skipped elsewhere; Windows must use WSL2/containers |
+| Core still trusts caller-supplied `origin_tier` | core unchanged by mandate | the Broker is the only caller and builds ctx itself |
+| Policy → asset list is human work | out of scope for code | owner signs exact hosts only |
+| Test seams (`broker.hooks`) exist in the class | needed for R-1/R-2/R-5 ordering | in-process only; no IPC path sets them |
+
+## 7. Not done (by mandate)
+
+No real HTTP client or production transport · no real target requests · no active
+testing · no core / Trust Tier changes · no second authorization system · no HOLD
+approval · no merge into main · no production-readiness claim.

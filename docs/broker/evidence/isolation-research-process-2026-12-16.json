@@ -1,0 +1,79 @@
+{
+    "uid": 65534,
+    "gid": 65534,
+    "groups": [],
+    "proposal": {
+        "ok": true
+    },
+    "replay": {
+        "ok": false,
+        "code": "replay"
+    },
+    "control": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "inet_public": {
+        "ok": false,
+        "error": "OSError",
+        "errno": 101
+    },
+    "inet_loopback": {
+        "ok": false,
+        "error": "OSError",
+        "errno": 101
+    },
+    "dns": {
+        "ok": false,
+        "error": "gaierror",
+        "errno": -3
+    },
+    "read_gate_key": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "read_owner_key": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "read_trusted": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "read_policy": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "read_state_dir_file": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "write_trusted": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "create_in_socket_dir": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "replace_socket": {
+        "ok": false,
+        "error": "PermissionError",
+        "errno": 13
+    },
+    "oversized": {
+        "ok": false,
+        "code": "oversized"
+    },
+    "busy": {
+        "ok": true
+    }
+}
