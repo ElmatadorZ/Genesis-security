@@ -1,6 +1,27 @@
 # Phase 1 — No-Network Broker: Test Execution Report
 
-## Remediation round (after independent review of `22acb3f`)
+## Round 2 remediation (after independent review of `c387505`)
+
+Baselines kept: `22acb3f` (review 1) and `c387505` (review 2) are both unchanged ancestors of the head.
+
+| Change | Tests added |
+| --- | --- |
+| F4: background clock monitor — idle rollback halts within 1 s; round-1 wording corrected | `test_clock.py` +4 (idle rollback halts with no request; no false halt while time passes; request after idle rollback refused; monitor thread stops with the Broker) |
+| F5: denial tracking memory bound (`max_denial_keys`, overflow key per code, sanitised codes) | `test_denial_flood.py` +3 (10 000 distinct uids → ≤ 65 keys and every denial counted; overflow keeps classes separate; code sanitising) |
+
+| Suite | Local (Linux, Python 3.13, root) |
+| --- | --- |
+| Broker suite | **205 passed, 1 xfailed** (206 collected = 199 + 7), 3 consecutive runs |
+|   isolation (needs Linux + root + Python ≥ 3.12 + permission to create a network namespace) | 6 passed |
+| Core under `unittest` | Ran 46, OK (expected failures=2) |
+| Whole tree (pytest) | 249 passed, 3 xfailed |
+| Red-team CLI | 45 cases, 0 security failures |
+
+Note on the reviewer's environment: the 2 isolation failures reported in review 2 are `os.unshare(CLONE_NEWNET)`
+being refused there (no CAP_SYS_ADMIN). They are not skipped by design, because a skip would hide exactly that
+condition in CI. In CI the broker job runs them as root on GitHub-hosted Ubuntu runners.
+
+## Remediation round 1 (after independent review of `22acb3f`)
 
 Reviewed baseline `22acb3f` is unchanged and remains on the branch; fixes are follow-up commits.
 

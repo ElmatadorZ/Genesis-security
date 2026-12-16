@@ -153,8 +153,8 @@ Broker and research process under WSL2 or a Linux container.
 | **F6** `touches_private` not passed | `touches_private=True` on every action (v1 conservative default, no downgrade path). | `test_authority_tier.py` |
 | **F2** trusted files: owner not checked, symlinks, TOCTOU | `isolation.read_owner_file()`: no symlink anywhere in the path; every parent owned by root/owner and not group/other writable (sticky allowed); `open(O_NOFOLLOW\|O_NONBLOCK)` then `fstat()` **on that descriptor**: regular file, owner uid, `nlink == 1`, not group/other writable, size-bounded; bytes read from the same fd. Gate key: same, broker uid, 0600. | `test_root_of_trust.py` |
 | **F3** broker uid could equal owner uid | all three uids pairwise distinct; research ≠ root | `test_root_of_trust.py` |
-| **F4** clock rollback revived expired sessions | expiry latched (terminal); per-session monotonic deadline; buckets and nonce pruning on `time.monotonic()`; rollback detector on `wall − monotonic` (catches a step back made while idle) → halt; persisted wall high-water mark → refuse start after restart/reboot | `test_clock.py` |
-| **F5** unbounded denial audit | per-(peer uid, code) bucket for individual records + counted `broker.denied_summary`; full detail in droppable telemetry; storage guard halts while the reserve is still free for critical records | `test_denial_flood.py` |
+| **F4** clock rollback revived expired sessions | expiry latched (terminal); per-session monotonic deadline; buckets and nonce pruning on `time.monotonic()`; rollback detector on `wall − monotonic` → halt; **background clock monitor** (round 2) runs that check every `clock_monitor_interval_s` (1 s) under `auth_lock`, so an idle Broker halts too; persisted wall high-water mark → refuse start after restart/reboot | `test_clock.py` |
+| **F5** unbounded denial audit | per-(peer uid, code) bucket for individual records + counted `broker.denied_summary`; full detail in droppable telemetry; storage guard halts while the reserve is still free for critical records; **round 2:** tracking table capped at `max_denial_keys` (256) — further peers fold into one `overflow` key per code (code and count kept, uid only in telemetry), one `broker.denial_tracking_overflow` record; codes sanitised to `[a-z_]{1,32}` | `test_denial_flood.py` |
 | extra | torn consumed-grant ledger → refuse start + documented repair | `test_ledger_torn_write.py` |
 | extra | core-level tracking of the URL-encoding gap (`unittest.expectedFailure`, outside the broker suite) | `tests/test_known_core_gaps.py` |
 
@@ -169,11 +169,21 @@ what the tests lock in. Making multi-request sessions possible again requires an
 decision (a signed per-action approval, a signed `touches_private=false` scope, or
 another design) — none is implemented.
 
+### Correction to the round-1 wording (F4)
+
+The round-1 report said the detector "catches a step back made while the Broker was idle".
+That was true only in the sense that a step back made during idle time was detected **at the
+next operation**; nothing ran while idle. The review was right to reject the claim. Round 2
+adds the background monitor, so the statement now holds with a bound of
+`clock_monitor_interval_s`. The monitor holds `auth_lock` while checking, so a check and a
+commit never interleave.
+
 ### Clock tolerances (F4)
 
 | Situation | Behaviour |
 | --- | --- |
 | wall clock steps back ≤ 2 s (`clock_tolerance_s`) | tolerated; sessions still end on their monotonic deadline |
-| steps back > 2 s while running (even while idle) | halt + `broker.clock_rollback` |
+| steps back > 2 s during an operation | halt + `broker.clock_rollback` at that operation |
+| steps back > 2 s while idle | the clock monitor halts within `clock_monitor_interval_s` (default 1 s) — no request needed |
 | behind the persisted high-water mark at start (restart/reboot) | refuse to start |
 | wall clock jumps forward | sessions may expire early (safe); the high-water mark moves up, so a later correction back is a rollback → halt |
