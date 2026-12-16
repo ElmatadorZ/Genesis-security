@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -57,6 +58,8 @@ from .transport import OutboundRequest, Transport, TransportResult
 
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
              "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+DENIAL_CODE_RE = re.compile(r"^[a-z_]{1,32}$")
+OVERFLOW_UID = "overflow"          # aggregate key once max_denial_keys distinct keys exist
 RESEARCH_TIER = Tier.T2            # F1 — never T0/T1
 TOUCHES_PRIVATE_V1 = True          # F6 — conservative default, no downgrade path in v1
 SENSITIVE_HEADER_WORDS = ("cookie", "authorization", "token", "key", "secret", "session")
@@ -77,6 +80,7 @@ class BrokerConfig:
     clock: Callable[[], float] = field(default=time.time)          # wall clock (expiry, ts)
     monotonic: Callable[[], float] = field(default=time.monotonic)  # in-epoch durations (F4)
     clock_tolerance_s: float = 2.0      # wall-clock step-back tolerated before halting (F4)
+    clock_monitor_interval_s: float = 1.0   # background check while idle (F4, round 2); 0 disables
     # F5 — bounded denial audit
     denial_burst: int = 20              # individual audit records per (peer uid, denial code) …
     denial_per_s: float = 0.2           # … refilled at this rate; the rest are counted
@@ -85,6 +89,7 @@ class BrokerConfig:
     audit_reserve_bytes: int = 8 << 20   # kept free for critical records (commit, result, halt …)
     telemetry_path: Optional[Path] = None   # default: <state_dir>/telemetry.jsonl
     telemetry_max_bytes: int = 8 << 20
+    max_denial_keys: int = 256          # memory bound on (peer uid, code) tracking (F5, round 2)
 
 
 class Broker:
@@ -107,6 +112,9 @@ class Broker:
         self._denial_buckets: dict[tuple, TokenBucket] = {}
         self._suppressed: dict[tuple, dict] = {}
         self._summary_at: dict[tuple, float] = {}
+        self._monitor: Optional[threading.Thread] = None
+        self._monitor_stop = threading.Event()
+        self.denial_overflow_events = 0
         self.telemetry = Telemetry(config.telemetry_path or Path(config.state_dir) / "telemetry.jsonl",
                                    config.telemetry_max_bytes)
         self.auth_lock = threading.Lock()          # the single linearization lock
@@ -137,6 +145,11 @@ class Broker:
             st.release_instance_lock()
             raise
         self.started = True
+        if self.cfg.clock_monitor_interval_s > 0:
+            self._monitor_stop.clear()
+            self._monitor = threading.Thread(target=self._clock_monitor, name="broker-clock-monitor",
+                                             daemon=True)
+            self._monitor.start()
 
     def _start_locked(self) -> None:
         cfg, st = self.cfg, self.state
@@ -189,6 +202,10 @@ class Broker:
             raise StartupRefused("could not write the start-up audit record")
 
     def stop(self) -> None:
+        self._monitor_stop.set()
+        if self._monitor is not None:
+            self._monitor.join(timeout=5)
+            self._monitor = None
         if self.started:
             self.flush_denial_summaries()
         self.started = False
@@ -448,6 +465,18 @@ class Broker:
         return {k: ("[REDACTED]" if any(w in k.lower() for w in SENSITIVE_HEADER_WORDS) else str(v)[:512])
                 for k, v in list(h.items())[:50]}
 
+    def _clock_monitor(self) -> None:
+        """F4 round 2: check the clock while idle, so a step back halts the Broker within
+        clock_monitor_interval_s even if no proposal or activation arrives."""
+        while not self._monitor_stop.wait(self.cfg.clock_monitor_interval_s):
+            if self.halted:
+                return
+            with self.auth_lock:
+                try:
+                    self._check_clock_locked(self.clock())
+                except Deny:
+                    return                      # already halted + recorded
+
     def _check_clock_locked(self, now: float) -> None:
         """F4 rollback detection.
 
@@ -487,8 +516,19 @@ class Broker:
         now_m = self.mono()
         rec = {"code": d.code, "detail": d.detail, "session_id": sid, "peer_uid": uid}
         self.telemetry.write({"ts": self.clock(), **rec})
-        key = (uid, d.code)
+        code = d.code if DENIAL_CODE_RE.match(d.code) else "invalid_code"
         with self._denial_lock:
+            key = (uid, code)
+            if key not in self._denial_buckets and len(self._denial_buckets) >= self.cfg.max_denial_keys:
+                # F5 round 2: tracking table full → fold into one overflow key per code.
+                # The code survives, the count survives (summary), only the uid is lost
+                # (it stays in telemetry). Codes are a fixed finite set, so memory is
+                # bounded by max_denial_keys + |codes|.
+                if self.denial_overflow_events == 0:
+                    self._audit_or_halt("broker.denial_tracking_overflow",
+                                        {"max_denial_keys": self.cfg.max_denial_keys, "first_uid": uid})
+                self.denial_overflow_events += 1
+                key = (OVERFLOW_UID, code)
             b = self._denial_buckets.get(key)
             if b is None:
                 b = self._denial_buckets[key] = TokenBucket(self.cfg.denial_burst, self.cfg.denial_per_s,

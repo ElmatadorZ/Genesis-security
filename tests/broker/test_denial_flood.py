@@ -141,3 +141,44 @@ def test_telemetry_is_size_capped(env):
     assert tel.stat().st_size <= cap
     assert (env.state / "telemetry.jsonl.1").stat().st_size <= cap
     assert not list(env.state.glob("telemetry.jsonl.2"))   # only one old generation kept
+
+
+# ── round 2: memory bound on denial tracking ──
+def test_denial_tracking_memory_is_bounded_across_many_uids(env):
+    b = Broker(env.config(max_denial_keys=64), FakeTransport())
+    b.start()
+    n = 10_000
+    for uid in range(100_000, 100_000 + n):            # 10 000 distinct peer uids
+        b.handle(proposal("s-abcdef123456"), PeerCred(1, uid, uid))
+    from genesis_broker.broker import OVERFLOW_UID
+    assert len(b._denial_buckets) <= 64 + 1             # 64 keys + one overflow key for this code
+    assert len(b._summary_at) <= 65 and len(b._suppressed) <= 65
+    b.stop()
+    ind = sum(1 for e in _audit(env, "broker.denied") if e["payload"]["code"] == "unauthorized_peer")
+    summ = sum(e["payload"]["count"] for e in _audit(env, "broker.denied_summary")
+               if e["payload"]["code"] == "unauthorized_peer")
+    assert ind + summ == n                              # every denial still accounted for
+    assert any(e["payload"]["peer_uid"] == OVERFLOW_UID for e in _audit(env, "broker.denied")
+               + _audit(env, "broker.denied_summary"))
+    ov = _audit(env, "broker.denial_tracking_overflow")
+    assert len(ov) == 1 and b.denial_overflow_events == n - 64
+
+
+def test_overflow_keeps_codes_separate(env):
+    """Once the table is full, different denial classes still get their own records."""
+    b = Broker(env.config(max_denial_keys=4), FakeTransport())
+    b.start()
+    for uid in range(200_000, 200_010):
+        b.handle(proposal("s-abcdef123456"), PeerCred(1, uid, uid))   # fills the table
+    b.handle(b"{", RESEARCH)                                          # new class after overflow
+    codes = {e["payload"]["code"] for e in _audit(env, "broker.denied")}
+    assert {"unauthorized_peer", "schema"} <= codes
+    b.stop()
+
+
+def test_denial_code_is_sanitised(env):
+    from genesis_broker.errors import Deny
+    b = env.broker()
+    b._deny(Deny("X" * 500), None, RESEARCH)
+    assert (RESEARCH.uid, "invalid_code") in b._denial_buckets
+    b.stop()

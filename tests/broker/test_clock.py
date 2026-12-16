@@ -136,3 +136,65 @@ def test_future_not_before_is_not_live_yet(env):
     env.clock.advance(101)
     assert b.handle(proposal(sid, ts=env.clock.t), RESEARCH)["ok"]
     b.stop()
+
+
+# ── round 2: idle detection by the background clock monitor ──
+def _wait(pred, timeout=3.0):
+    import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return pred()
+
+
+def _monitored(env, interval=0.02):
+    from genesis_broker import Broker
+    b = Broker(env.config(clock_monitor_interval_s=interval), FakeTransport())
+    b.start()
+    return b
+
+
+def test_idle_rollback_halts_without_any_request(env):
+    """Review round 2: no proposal, no activation — the monitor alone must halt."""
+    b = _monitored(env)
+    env.clock.advance(100)
+    env.clock.set_wall(env.clock.t - 30)
+    assert _wait(lambda: b.halted), "monitor did not halt on idle rollback"
+    assert _wait(lambda: (env.state / "HALTED").exists())
+    assert _wait(lambda: any(e["event"] == "broker.clock_rollback" for e in env.audit_events()))
+    b.stop()
+
+
+def test_idle_monitor_no_false_halt_while_time_passes(env):
+    import time
+    b = _monitored(env)
+    for _ in range(20):
+        env.clock.advance(5)                  # normal time flow, wall and monotonic together
+        time.sleep(0.01)
+    env.clock.set_wall(env.clock.t - 1.0)     # within tolerance
+    time.sleep(0.1)
+    assert not b.halted
+    b.stop()
+
+
+def test_idle_rollback_then_request_is_refused(env):
+    t = FakeTransport()
+    from genesis_broker import Broker
+    b = Broker(env.config(clock_monitor_interval_s=0.02), t)
+    b.start()
+    sid = _session(b, env)
+    env.clock.set_wall(env.clock.t - 60)
+    assert _wait(lambda: b.halted)
+    assert b.handle(proposal(sid, ts=env.clock.t), RESEARCH)["code"] == "halted"
+    assert t.calls == []
+    b.stop()
+
+
+def test_monitor_thread_stops_with_broker(env):
+    import threading
+    b = _monitored(env)
+    assert any(th.name == "broker-clock-monitor" for th in threading.enumerate())
+    b.stop()
+    assert not any(th.name == "broker-clock-monitor" and th.is_alive() for th in threading.enumerate())
