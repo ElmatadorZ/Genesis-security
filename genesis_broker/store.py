@@ -112,22 +112,35 @@ class StateDir:
 
     # ── append-only ledgers ──
     def append(self, ledger: Path, record: dict) -> None:
-        with open(ledger, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        """One O_APPEND write per record, fsync'd before returning."""
+        line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+        fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            if os.write(fd, line) != len(line):
+                raise OSError("short write to ledger")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def read(self, ledger: Path) -> Iterator[dict]:
+        """Fail closed on any damage. A torn final line (crash mid-append) is reported
+        separately because its repair procedure is specific (docs/broker/architecture.md §4):
+        the owner removes the torn tail and, before signing new grants, revokes every
+        grant issued before the crash — the torn record may be the only proof a grant
+        was consumed."""
         if not ledger.exists():
             return
-        with open(ledger, encoding="utf-8") as f:
-            for n, line in enumerate(f, 1):
-                if not line.strip():
-                    continue
-                try:
-                    yield json.loads(line)
-                except ValueError:
-                    raise StartupRefused(f"{ledger.name} line {n} is corrupt") from None
+        data = ledger.read_bytes()
+        if data and not data.endswith(b"\n"):
+            raise StartupRefused(f"{ledger.name}: torn final record (crash during append) — "
+                                 "owner repair required, see architecture.md §4")
+        for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                raise StartupRefused(f"{ledger.name} line {n} is corrupt") from None
 
 
 def _read_json(path: Path, default: Any) -> Any:

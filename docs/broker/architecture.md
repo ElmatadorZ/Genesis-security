@@ -1,6 +1,8 @@
 # Research Broker — Architecture & Security (Phase 1, no network)
 
 Status: **Phase 1 prototype on branch `phase1/no-network-broker`. Not production ready. Not merged.**
+Reviewed baseline: `22acb3f` (Skynet independent review, 2026-12-16: Changes Required). Remediation of
+F1–F6 is in follow-up commits on the same branch — see §7.
 Scope approved by the owner on 2026-12-16 ("Phase 1 Approved — Conditional").
 
 ## 1. What the Broker is
@@ -9,6 +11,14 @@ The Research Broker is a new trusted component that sits between an untrusted
 research process and the outside world. It is the only place a research
 *Proposal* can become an *action*. In Phase 1 it has **no network transport**:
 every test runs against `tests/broker/fake_transport.py`, which opens no sockets.
+
+**Precise transport guarantee.** There is **no production network transport
+implementation in this repository**, the Broker refuses to start without an injected
+transport, and nothing outside `tests/` injects one. This is *not* a claim that the
+Phase 1 runtime cannot reach a network: `Broker(config, transport)` accepts any
+object with `send()`, so Python code that constructs a Broker could inject one that
+does. Making that impossible needs a deployment boundary (e.g. the Broker process in a
+network namespace of its own, like the research process) — Phase 2 scope.
 
 ```
  research process (uid R, own netns)          owner machine
@@ -60,7 +70,8 @@ the core remains stdlib-only.
 
 ## 3. Owner design corrections C4–C7 (as implemented)
 
-**C4 — No HOLD approval in Phase 1.** `owner_confirm` is `None` and the Broker treats
+**C4 — No HOLD approval in Phase 1.** (See also F6 in §7: with `touches_private=True`
+this makes every session single-request.) `owner_confirm` is `None` and the Broker treats
 any verdict other than `ALLOW` (including `HOLD`) as a denial. With exact hosts and
 GET/HEAD only, an in-scope request is `ALLOW` anyway. There is no approval channel
 to attack because none exists.
@@ -105,6 +116,15 @@ A halt writes `state/HALTED`; the Broker refuses to start until the owner remove
 | `consumed_grants.jsonl` | every grant ever activated |
 | `revocations.jsonl` | full signed revocation envelopes, re-verified at every start |
 | `HALTED` | present ⇒ Broker will not start |
+| `clock_hwm.json` | highest wall-clock value seen (F4); start refused if the clock is behind it |
+| `telemetry.jsonl[.1]` | droppable full denial detail (F5); not evidence, size-capped |
+
+**Torn ledger repair.** A crash during the append of a consumed-grant record leaves a
+final line without a newline; the Broker then refuses to start ("torn final record").
+Repair: (1) the owner removes the torn tail, (2) starts the Broker and, before signing
+any new grant, signs a `revocation` with scope `all` (it covers every grant issued
+before it), (3) signs fresh grants. A torn record may be the only proof a grant was
+consumed, so step 2 is mandatory. Any other damaged line also refuses start.
 
 The tamper-evident audit chain is the existing `AuditTrail`; the Broker refuses to
 start if it does not verify. On start, every commit with no recorded result is
@@ -124,3 +144,36 @@ they can have side effects on the server.
 
 Linux and Python ≥ 3.12 only (`os.unshare` is 3.12+; on 3.11 the sandbox refuses to start rather than run without a network namespace) (`SO_PEERCRED`, `unshare(CLONE_NEWNET)`, `flock`). On Windows run the
 Broker and research process under WSL2 or a Linux container.
+
+## 7. Independent review remediation (baseline `22acb3f`)
+
+| Finding | Change | Tests |
+| --- | --- | --- |
+| **F1** research action reached the gate as T1 | gate ctx is built only in `Broker._gate_ctx()`: `origin_tier=Tier.T2`; no `Tier.T0/T1` anywhere in `genesis_broker` (AST-checked). An owner-signed grant authorises a session; it does not make the agent an owner message. | `test_authority_tier.py` |
+| **F6** `touches_private` not passed | `touches_private=True` on every action (v1 conservative default, no downgrade path). | `test_authority_tier.py` |
+| **F2** trusted files: owner not checked, symlinks, TOCTOU | `isolation.read_owner_file()`: no symlink anywhere in the path; every parent owned by root/owner and not group/other writable (sticky allowed); `open(O_NOFOLLOW\|O_NONBLOCK)` then `fstat()` **on that descriptor**: regular file, owner uid, `nlink == 1`, not group/other writable, size-bounded; bytes read from the same fd. Gate key: same, broker uid, 0600. | `test_root_of_trust.py` |
+| **F3** broker uid could equal owner uid | all three uids pairwise distinct; research ≠ root | `test_root_of_trust.py` |
+| **F4** clock rollback revived expired sessions | expiry latched (terminal); per-session monotonic deadline; buckets and nonce pruning on `time.monotonic()`; rollback detector on `wall − monotonic` (catches a step back made while idle) → halt; persisted wall high-water mark → refuse start after restart/reboot | `test_clock.py` |
+| **F5** unbounded denial audit | per-(peer uid, code) bucket for individual records + counted `broker.denied_summary`; full detail in droppable telemetry; storage guard halts while the reserve is still free for critical records | `test_denial_flood.py` |
+| extra | torn consumed-grant ledger → refuse start + documented repair | `test_ledger_torn_write.py` |
+| extra | core-level tracking of the URL-encoding gap (`unittest.expectedFailure`, outside the broker suite) | `tests/test_known_core_gaps.py` |
+
+### Consequence of F1 + F6 with C4 (owner decision needed)
+
+The core's L3 rule HOLDs egress when the task carries T3 data **and** `touches_private`
+is set. The first response of a session is wrapped as T3 and taints that session's task,
+so **every request after the first in a session is HOLD**, and with no HOLD approval
+(C4) it is denied. A session therefore yields exactly one allowed request; further
+requests need a new owner-signed grant. This is the fail-closed reading of F6 and is
+what the tests lock in. Making multi-request sessions possible again requires an owner
+decision (a signed per-action approval, a signed `touches_private=false` scope, or
+another design) — none is implemented.
+
+### Clock tolerances (F4)
+
+| Situation | Behaviour |
+| --- | --- |
+| wall clock steps back ≤ 2 s (`clock_tolerance_s`) | tolerated; sessions still end on their monotonic deadline |
+| steps back > 2 s while running (even while idle) | halt + `broker.clock_rollback` |
+| behind the persisted high-water mark at start (restart/reboot) | refuse to start |
+| wall clock jumps forward | sessions may expire early (safe); the high-water mark moves up, so a later correction back is a rollback → halt |

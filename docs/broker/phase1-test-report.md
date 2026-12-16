@@ -1,5 +1,38 @@
 # Phase 1 — No-Network Broker: Test Execution Report
 
+## Remediation round (after independent review of `22acb3f`)
+
+Reviewed baseline `22acb3f` is unchanged and remains on the branch; fixes are follow-up commits.
+
+| Suite | Count (local, Linux 6.18, Python 3.13.18, root) |
+| --- | --- |
+| Core unit tests (unchanged files) | 43 passed (+10 subtests) |
+| Core known-gap tracking (`tests/test_known_core_gaps.py`, new) | 1 passed, 2 expected failures |
+| Core under `unittest` (what the core CI job runs, no pytest/cryptography) | `Ran 46 tests … OK (expected failures=2)` |
+| Broker suite `tests/broker/` | **198 passed, 1 xfailed** (199 collected) |
+|   of which isolation (`test_isolation_ipc.py`, needs Linux + root + Python ≥3.12) | 6 passed |
+| Whole tree (pytest) | 242 passed, 3 xfailed |
+| Red-team CLI | 45 cases, 0 security failures (unchanged) |
+| `git diff main -- genesis_security/` | empty |
+
+**Count reconciliation** (the review found 184 vs 142):
+`184` = whole tree at `ce846b8` (43 core + 141 broker passed). `142 passed, 1 xfailed` = broker suite at
+`22acb3f` (143 collected; +1 test for the Python 3.12 refusal). Skynet's run of the same snapshot:
+136 passed + 1 xfailed outside isolation, and of the 6 isolation tests 2 could not create a network namespace
+in that environment (the remaining 4 do not need one). This round: 199 collected = 143 baseline
++ 26 root-of-trust + 7 authority + 9 clock + 8 flood + 4 ledger + 2 from splitting restructured tests
+(`test_rate_limit_and_refill` → session + host variants; R-3 → multi-session + single-session).
+
+**Restructured tests (F6 consequence, see architecture §7):** `test_request_budget`,
+`test_rate_limit_and_refill` (now `…_session_bucket` and `…_host_bucket`), `test_R3_…`,
+`test_full_flow_opens_no_inet_socket` assumed several allowed requests in one session, which F6 now
+forbids. Each still checks the same mechanism (budget, refill, token bound under concurrency, zero inet
+sockets); none was deleted.
+
+---
+
+## Baseline report (`ce846b8` / `22acb3f`)
+
 Date: 2026-12-16 · Branch: `phase1/no-network-broker` (base `8573183`, v1.0.0)
 Environment: Linux 6.18 (container, root), Python 3.13.18, pytest 9.1.1, cryptography 50.0.1
 Raw evidence: [`evidence/`](evidence/) — full `pytest -v` log, red-team CLI output,
