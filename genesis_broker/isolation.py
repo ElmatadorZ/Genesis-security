@@ -26,35 +26,81 @@ SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "PYTHONPATH")
 
 
 def check_identities(broker_uid: int, research_uid: int, owner_uid: int) -> None:
-    if research_uid in (broker_uid, owner_uid):
-        raise StartupRefused("research process must have its own dedicated UID")
+    """F3: three distinct identities. The Broker must not share a uid with the owner
+    (it could read the owner's private key) or with research (it could be driven)."""
     if research_uid == 0:
         raise StartupRefused("research process must not run as root")
+    if research_uid in (broker_uid, owner_uid):
+        raise StartupRefused("research process must have its own dedicated UID")
+    if broker_uid == owner_uid:
+        raise StartupRefused("broker and owner must have distinct UIDs (separation of duties)")
 
 
-def check_secret_file(path: str | Path) -> None:
-    """Broker-only secret (gate HMAC key): owned by the broker uid, mode 0600 or stricter."""
-    st = _stat(path)
-    if st.st_uid != os.geteuid():
-        raise StartupRefused(f"{path} must be owned by the broker uid")
-    if st.st_mode & 0o077:
-        raise StartupRefused(f"{path} must not be accessible to group/other (mode {oct(st.st_mode & 0o777)})")
+def _check_path_chain(path: str | Path, allowed_owners: set[int], what: str) -> None:
+    """No symlink anywhere in the path, and every parent directory is owned by an
+    allowed uid and is not group/other writable (a sticky bit, as on /tmp, is allowed)."""
+    absolute = os.path.abspath(path)
+    if os.path.realpath(absolute) != absolute:
+        raise StartupRefused(f"{what}: path contains a symlink ({path})")
+    for parent in Path(absolute).parents:
+        st = os.stat(parent)
+        if st.st_uid not in allowed_owners:
+            raise StartupRefused(f"{what}: parent dir {parent} owned by uid {st.st_uid}, "
+                                 f"expected one of {sorted(allowed_owners)}")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not st.st_mode & stat.S_ISVTX:
+            raise StartupRefused(f"{what}: parent dir {parent} is group/other writable")
 
 
-def check_not_writable_by_others(path: str | Path, research_uid: int) -> None:
-    """Owner-installed files the Broker only reads (trusted keys, signed policy)."""
-    st = _stat(path)
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise StartupRefused(f"{path} must not be group/other writable")
-    if st.st_uid == research_uid:
-        raise StartupRefused(f"{path} must not be owned by the research uid")
-
-
-def _stat(path: str | Path) -> os.stat_result:
+def _read_fd_checked(path: str | Path, expected_uid: int, what: str, max_bytes: int,
+                     secret: bool) -> bytes:
+    """Open with O_NOFOLLOW, then validate the SAME descriptor with fstat() and read
+    from it — no stat-then-open window for a swap."""
     try:
-        return os.stat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY | os.O_NONBLOCK)
+        # O_NONBLOCK: a FIFO planted in place of the file must not hang start-up
     except OSError as e:
-        raise StartupRefused(f"cannot stat {path}: {e}") from None
+        raise StartupRefused(f"{what}: cannot open {path} safely: {e}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StartupRefused(f"{what}: {path} is not a regular file")
+        if st.st_uid != expected_uid:
+            raise StartupRefused(f"{what}: {path} owned by uid {st.st_uid}, expected {expected_uid}")
+        if st.st_nlink != 1:
+            raise StartupRefused(f"{what}: {path} has {st.st_nlink} hard links"
+                                 + (" (replaced or deleted while open)" if st.st_nlink == 0 else ""))
+        if secret and st.st_mode & 0o077:
+            raise StartupRefused(f"{what}: {path} must not be accessible to group/other "
+                                 f"(mode {oct(st.st_mode & 0o777)})")
+        if not secret and st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise StartupRefused(f"{what}: {path} must not be group/other writable")
+        if st.st_size > max_bytes:
+            raise StartupRefused(f"{what}: {path} is larger than {max_bytes} bytes")
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > max_bytes:
+                raise StartupRefused(f"{what}: {path} grew past {max_bytes} bytes while reading")
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_owner_file(path: str | Path, owner_uid: int, what: str, max_bytes: int = 1 << 20) -> bytes:
+    """F2: trusted_keys.json and the signed policy — installed by the OWNER uid, in
+    directories only root or the owner can modify."""
+    _check_path_chain(path, {0, owner_uid}, what)
+    return _read_fd_checked(path, owner_uid, what, max_bytes, secret=False)
+
+
+def read_broker_secret(path: str | Path, what: str = "gate key", max_bytes: int = 4096) -> bytes:
+    """Broker-only secret (gate HMAC key): owned by the broker uid, mode 0600 or stricter."""
+    _check_path_chain(path, {0, os.geteuid()}, what)
+    return _read_fd_checked(path, os.geteuid(), what, max_bytes, secret=True)
 
 
 def _drop_into_sandbox(uid: int, gid: int) -> None:          # runs in the child, before exec

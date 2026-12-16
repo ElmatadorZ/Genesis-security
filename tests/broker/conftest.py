@@ -68,6 +68,7 @@ class Env:
         env = self.signer.sign("broker_policy", self.policy_payload(**kw))
         self.policy_path.write_text(json.dumps(env))
         os.chmod(self.policy_path, 0o644)
+        os.chown(self.policy_path, OWNER_UID, OWNER_GID)       # installed by the owner (F2)
         return env
 
     def grant(self, **over) -> dict:
@@ -122,6 +123,7 @@ RESEARCH = PeerCred(pid=4242, uid=RESEARCH_UID, gid=RESEARCH_GID)
 def env(tmp_path: Path) -> Env:
     owner_dir = tmp_path / "owner"
     key_path, trusted = generate_keypair(owner_dir, "owner-2026")
+    os.chown(trusted, OWNER_UID, OWNER_GID)                     # owner-installed (F2)
     signer = OwnerSigner.load(key_path, "owner-2026")
     gate_key = tmp_path / "gate.key"
     fd = os.open(gate_key, os.O_WRONLY | os.O_CREAT, 0o600)

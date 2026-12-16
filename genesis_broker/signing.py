@@ -40,8 +40,14 @@ class TrustedKeys:
 
     @classmethod
     def load(cls, path: str | Path) -> "TrustedKeys":
+        """Convenience for tools/tests. The Broker itself uses from_bytes() on bytes
+        read through isolation.read_owner_file() (ownership + symlink checks)."""
+        return cls.from_bytes(Path(path).read_bytes())
+
+    @classmethod
+    def from_bytes(cls, raw_file: bytes) -> "TrustedKeys":
         try:
-            d = json.loads(Path(path).read_text("utf-8"))
+            d = json.loads(raw_file.decode("utf-8"))
             if set(d) != {"keys", "revoked"}:
                 raise ValueError("trusted keys file must have exactly 'keys' and 'revoked'")
             keys = {}
@@ -53,7 +59,7 @@ class TrustedKeys:
                     raise ValueError(f"key {kid} is not a 32-byte Ed25519 public key")
                 keys[kid] = Ed25519PublicKey.from_public_bytes(raw)
             revoked = {str(k) for k in d["revoked"]}
-        except (OSError, ValueError, TypeError, binascii.Error, AttributeError) as e:
+        except (OSError, ValueError, TypeError, binascii.Error, AttributeError, UnicodeDecodeError) as e:
             raise StartupRefused(f"trusted keys unreadable: {e}") from None
         if not set(keys) - revoked:
             raise StartupRefused("no usable (non-revoked) owner key")

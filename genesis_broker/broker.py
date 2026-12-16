@@ -118,19 +118,18 @@ class Broker:
     def _start_locked(self) -> None:
         cfg, st = self.cfg, self.state
         isolation.check_identities(os.geteuid(), cfg.research_uid, cfg.owner_uid)
-        isolation.check_secret_file(cfg.gate_key_path)
-        for p in (cfg.trusted_keys_path, cfg.policy_path):
-            isolation.check_not_writable_by_others(p, cfg.research_uid)
         try:
-            key = bytes.fromhex(Path(cfg.gate_key_path).read_text().strip())
-        except ValueError:
+            key = bytes.fromhex(isolation.read_broker_secret(cfg.gate_key_path).decode("ascii").strip())
+        except (ValueError, UnicodeDecodeError):
             raise StartupRefused("gate key file must be hex") from None
         if len(key) < 32:
             raise StartupRefused("gate key must be at least 32 bytes")
         self._gate_key = key
-        self.keys = TrustedKeys.load(cfg.trusted_keys_path)
+        self.keys = TrustedKeys.from_bytes(
+            isolation.read_owner_file(cfg.trusted_keys_path, cfg.owner_uid, "trusted keys"))
         try:
-            policy = self._verify_policy(json.loads(Path(cfg.policy_path).read_text("utf-8")))
+            policy = self._verify_policy(json.loads(
+                isolation.read_owner_file(cfg.policy_path, cfg.owner_uid, "signed policy")))
         except (Deny, ValueError) as e:
             raise StartupRefused(f"policy refused: {e}") from None
         self.audit = (self.audit_factory(cfg.audit_path, key) if self.audit_factory
