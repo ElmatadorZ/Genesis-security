@@ -52,6 +52,7 @@ from .schema import INTENT_METHOD, Proposal, parse_proposal
 from .session import Revocation, Session
 from .signing import TrustedKeys
 from .store import StateDir
+from .telemetry import Telemetry
 from .transport import OutboundRequest, Transport, TransportResult
 
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -76,6 +77,14 @@ class BrokerConfig:
     clock: Callable[[], float] = field(default=time.time)          # wall clock (expiry, ts)
     monotonic: Callable[[], float] = field(default=time.monotonic)  # in-epoch durations (F4)
     clock_tolerance_s: float = 2.0      # wall-clock step-back tolerated before halting (F4)
+    # F5 — bounded denial audit
+    denial_burst: int = 20              # individual audit records per (peer uid, denial code) …
+    denial_per_s: float = 0.2           # … refilled at this rate; the rest are counted
+    denial_summary_interval_s: float = 60.0
+    audit_budget_bytes: int = 512 << 20  # total size of the security audit chain
+    audit_reserve_bytes: int = 8 << 20   # kept free for critical records (commit, result, halt …)
+    telemetry_path: Optional[Path] = None   # default: <state_dir>/telemetry.jsonl
+    telemetry_max_bytes: int = 8 << 20
 
 
 class Broker:
@@ -94,6 +103,12 @@ class Broker:
         self._wall_hwm = 0.0
         self._hwm_saved_at = 0.0
         self._max_offset = float("-inf")
+        self._denial_lock = threading.RLock()
+        self._denial_buckets: dict[tuple, TokenBucket] = {}
+        self._suppressed: dict[tuple, dict] = {}
+        self._summary_at: dict[tuple, float] = {}
+        self.telemetry = Telemetry(config.telemetry_path or Path(config.state_dir) / "telemetry.jsonl",
+                                   config.telemetry_max_bytes)
         self.auth_lock = threading.Lock()          # the single linearization lock
         self._nonce_lock = threading.Lock()
         self.sessions: dict[str, Session] = {}
@@ -174,6 +189,8 @@ class Broker:
             raise StartupRefused("could not write the start-up audit record")
 
     def stop(self) -> None:
+        if self.started:
+            self.flush_denial_summaries()
         self.started = False
         self.state.release_instance_lock()
 
@@ -208,6 +225,7 @@ class Broker:
     def activate_session(self, envelope: object) -> dict:
         try:
             self._require_running()
+            self._require_storage()
             g = self.keys.verify(envelope, "session_grant")
             with self.auth_lock:
                 now = self.clock()
@@ -282,6 +300,7 @@ class Broker:
         sid: Optional[str] = None
         try:
             self._require_running()
+            self._require_storage()
             if peer.uid != self.cfg.research_uid:
                 raise Deny("unauthorized_peer", f"uid {peer.uid} is not the research uid")
             p = parse_proposal(raw)
@@ -457,11 +476,71 @@ class Broker:
             raise Deny("halted", "broker halted — owner action required")
 
     def _deny(self, d: Deny, sid: Optional[str], peer: Optional[PeerCred]) -> dict:
-        if self.started and d.code not in ("halted", "not_started"):
-            self._audit_or_halt("broker.denied", {"code": d.code, "detail": d.detail,
-                                                  "session_id": sid,
-                                                  "peer_uid": peer.uid if peer else None})
-        return {"ok": False, "code": d.code, "detail": d.detail}
+        """F5: every denial goes to droppable telemetry in full. The security audit gets
+        the first `denial_burst` records per (peer uid, code) and then a token-bucket
+        trickle; the rest are COUNTED and written as broker.denied_summary, so no denial
+        class ever disappears from the evidence and no class can starve another."""
+        resp = {"ok": False, "code": d.code, "detail": d.detail}
+        if not self.started or d.code in ("halted", "not_started"):
+            return resp
+        uid = peer.uid if peer else None
+        now_m = self.mono()
+        rec = {"code": d.code, "detail": d.detail, "session_id": sid, "peer_uid": uid}
+        self.telemetry.write({"ts": self.clock(), **rec})
+        key = (uid, d.code)
+        with self._denial_lock:
+            b = self._denial_buckets.get(key)
+            if b is None:
+                b = self._denial_buckets[key] = TokenBucket(self.cfg.denial_burst, self.cfg.denial_per_s,
+                                                            self.mono)
+                self._summary_at[key] = now_m
+            if b.take():
+                if self._require_storage(raise_=False):
+                    self._audit_or_halt("broker.denied", rec)
+            else:
+                sup = self._suppressed.setdefault(key, {"count": 0, "first_ts": self.clock()})
+                sup["count"] += 1
+                sup["last_ts"] = self.clock()
+            if key in self._suppressed and now_m - self._summary_at[key] >= self.cfg.denial_summary_interval_s:
+                self._write_summary(key)
+        return resp
+
+    def _write_summary(self, key: tuple) -> None:
+        sup = self._suppressed.pop(key, None)
+        self._summary_at[key] = self.mono()
+        if sup:
+            self._audit_or_halt("broker.denied_summary", {"peer_uid": key[0], "code": key[1], **sup})
+
+    def flush_denial_summaries(self) -> None:
+        with self._denial_lock:
+            for key in list(self._suppressed):
+                self._write_summary(key)
+
+    def _free_bytes(self) -> int:
+        st = os.statvfs(Path(self.cfg.audit_path).parent)
+        return st.f_bavail * st.f_frsize
+
+    def _require_storage(self, raise_: bool = True) -> bool:
+        """F5: stop taking work while there is still room for the critical records
+        (commit, result, revocation, halt). The last `audit_reserve_bytes` of the
+        audit budget, and of the disk, are never spent on routine events."""
+        if self.halted:
+            if raise_:
+                raise Deny("halted", "broker halted")
+            return False
+        used = sum(f.stat().st_size for f in self.audit.files())
+        free = self._free_bytes()
+        reserve = self.cfg.audit_reserve_bytes
+        if used + reserve <= self.cfg.audit_budget_bytes and free >= reserve:
+            return True
+        self._halt(f"audit storage low: used={used} budget={self.cfg.audit_budget_bytes} free={free}")
+        self.flush_denial_summaries()
+        self._audit_or_halt("broker.storage_exhausted", {"used_bytes": used, "free_bytes": free,
+                                                         "budget_bytes": self.cfg.audit_budget_bytes,
+                                                         "reserve_bytes": reserve})
+        if raise_:
+            raise Deny("halted", "audit storage low — owner action required")
+        return False
 
     def _audit_or_halt(self, event: str, payload: dict[str, Any]) -> None:
         try:
