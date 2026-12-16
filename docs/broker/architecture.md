@@ -122,5 +122,5 @@ they can have side effects on the server.
 
 ## 6. Platform
 
-Linux only (`SO_PEERCRED`, `unshare(CLONE_NEWNET)`, `flock`). On Windows run the
+Linux and Python ≥ 3.12 only (`os.unshare` is 3.12+; on 3.11 the sandbox refuses to start rather than run without a network namespace) (`SO_PEERCRED`, `unshare(CLONE_NEWNET)`, `flock`). On Windows run the
 Broker and research process under WSL2 or a Linux container.

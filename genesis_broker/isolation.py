@@ -9,7 +9,7 @@
 * The Broker refuses to start if identities collide or key files are readable
   or writable by anyone else.
 
-Linux only. On Windows run the Broker under WSL2 or a Linux container.
+Linux and Python >= 3.12 only. On Windows run the Broker under WSL2 or a Linux container.
 """
 from __future__ import annotations
 
@@ -74,6 +74,9 @@ def spawn_research(argv: Sequence[str], uid: int, gid: int, cwd: str | None = No
         raise StartupRefused("research sandbox requires Linux (use WSL2 or a container on Windows)")
     if uid == 0:
         raise StartupRefused("research process must not run as root")
+    if not hasattr(os, "unshare"):          # added in Python 3.12; never fall back to no namespace
+        raise StartupRefused("research sandbox needs Python >= 3.12 (os.unshare) — refusing to run "
+                             "the research process without its own network namespace")
     env = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
     env.update(extra_env or {})
     return subprocess.Popen(list(argv), preexec_fn=lambda: _drop_into_sandbox(uid, gid), env=env,

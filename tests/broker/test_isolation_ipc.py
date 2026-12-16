@@ -27,8 +27,8 @@ from genesis_broker.isolation import spawn_research
 
 from .conftest import OWNER_GID, OWNER_UID, RESEARCH_GID, RESEARCH_UID, proposal
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0,
-                                reason="needs Linux and root to create namespaces / switch uids")
+pytestmark = pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0 or not hasattr(os, "unshare"),
+                                reason="needs Linux, root and Python >= 3.12 (namespaces / uid switch)")
 HERE = Path(__file__).parent
 
 
@@ -131,6 +131,14 @@ def test_server_refuses_writable_socket_dir(env, tmp_path):
     with pytest.raises(StartupRefused, match="writable"):
         BrokerServer(b, d, RESEARCH_GID, OWNER_GID).start()
     b.stop()
+
+
+def test_spawn_research_refuses_without_unshare(monkeypatch):
+    """Python 3.11 has no os.unshare: the sandbox must refuse, not run un-namespaced."""
+    from genesis_broker.errors import StartupRefused
+    monkeypatch.delattr(os, "unshare")
+    with pytest.raises(StartupRefused, match="3.12"):
+        spawn_research(["true"], RESEARCH_UID, RESEARCH_GID)
 
 
 def test_spawn_research_refuses_root():

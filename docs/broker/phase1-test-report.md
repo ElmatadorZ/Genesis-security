@@ -29,6 +29,8 @@ new `broker` CI job installs `.[broker]` + pytest and runs the suite as root so 
 execute (that step fails if any are skipped). The core job still installs **without** cryptography,
 which keeps the packaging guarantee under continuous test.
 
+The new job then failed on Python 3.11: `os.unshare` exists only from 3.12, so the sandbox's `preexec_fn` crashed. Fix (`5302184` → next commit): `spawn_research()` now refuses with `StartupRefused` on Python < 3.12 instead of crashing, a test covers that refusal, and the broker CI job runs on 3.12 and 3.13. The core still supports 3.11.
+
 ## 2. Acceptance criteria (owner's table) → evidence
 
 | Area | Acceptance | Tests | Result |

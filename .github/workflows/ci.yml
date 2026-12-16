@@ -30,12 +30,12 @@ jobs:
         run: genesis-security redteam
 
   broker:
-    # Phase 1 Research Broker (Linux only). Runs as root via sudo so the
+    # Phase 1 Research Broker (Linux, Python >= 3.12: the sandbox needs os.unshare). Runs as root via sudo so the
     # real-uid / network-namespace isolation tests execute instead of skipping.
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12", "3.13"]
+        python: ["3.12", "3.13"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
