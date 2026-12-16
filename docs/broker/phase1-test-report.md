@@ -19,6 +19,16 @@ and the JSON the sandboxed research process printed about itself.
 | Stability | Broker suite run 3× back to back: 141/141 each time |
 | Core diff | `git diff main -- genesis_security tests/test_*.py skill docs/adr` is **empty** |
 
+### CI correction (added after first push)
+
+The first push (`ce846b8`) turned CI **red** on all 6 matrix jobs. Core: 43 ok. But `unittest discover`
+also imported the pytest-based broker modules without pytest or cryptography installed (9 import errors),
+so the demo and red-team CI steps never ran. The local pytest run had hidden this. Fix (test infrastructure
+only, no source change): `tests/broker/__init__.py` opts that package out of unittest discovery, and a
+new `broker` CI job installs `.[broker]` + pytest and runs the suite as root so the isolation tests
+execute (that step fails if any are skipped). The core job still installs **without** cryptography,
+which keeps the packaging guarantee under continuous test.
+
 ## 2. Acceptance criteria (owner's table) → evidence
 
 | Area | Acceptance | Tests | Result |
